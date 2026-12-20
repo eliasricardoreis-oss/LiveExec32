@@ -3,6 +3,10 @@ name: Empacotar IPA 32-bit Standalone Pro (LiveExec32 + AutoJIT)
 on:
   workflow_dispatch:
     inputs:
+      liveexec32_repo_url:
+        description: 'URL do repositório Git do LiveExec32 (ex.: seu fork)'
+        required: true
+        type: string
       app_ipa_url:
         description: 'Link direto para o seu IPA 32-bit descriptografado'
         required: true
@@ -42,6 +46,7 @@ jobs:
     runs-on: macos-latest
 
     env:
+      LIVEEXEC32_REPO_URL: ${{ inputs.liveexec32_repo_url }}
       APP_IPA_URL: ${{ inputs.app_ipa_url }}
       LIVEEXEC32_IPA_URL: ${{ inputs.liveexec32_ipa_url }}
       STIKJIT_URL: ${{ inputs.stikjit_url }}
@@ -53,8 +58,19 @@ jobs:
     steps:
       - name: 1. Clonar LiveExec32 e preparar insert_dylib
         run: |
-          # Substitua pela URL exata do repositório LiveExec32 se usar um fork
-          git clone --depth 1 --branch dev https://github.com/LiveExec32/LiveExec32.git
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+
+          if ! git ls-remote "$LIVEEXEC32_REPO_URL" >/dev/null 2>&1; then
+            echo "Falha ao acessar $LIVEEXEC32_REPO_URL. Verifique se a URL está correta e é pública (ou use token/fork)."
+            exit 1
+          fi
+
+          if ! git clone --depth 1 --branch dev "$LIVEEXEC32_REPO_URL" LiveExec32; then
+            echo "Branch 'dev' não encontrada; tentando branch padrão..."
+            git clone --depth 1 "$LIVEEXEC32_REPO_URL" LiveExec32
+          fi
+
           cd LiveExec32
           git submodule update --init --recursive --depth 1
           cd ..
@@ -65,6 +81,7 @@ jobs:
 
       - name: 2. Baixar IPA alvo, LiveExec32.ipa e StikJIT
         run: |
+          set -euo pipefail
           mkdir -p work
           curl -fL "$APP_IPA_URL" -o work/target_32bit.ipa
           curl -fL "$LIVEEXEC32_IPA_URL" -o work/LiveExec32.ipa
@@ -75,6 +92,7 @@ jobs:
 
       - name: 3. Empacotar Runtime Standalone do LiveExec32
         run: |
+          set -euo pipefail
           cd LiveExec32
           bash Scripts/inject-standalone.sh \
             --output "../work/raw_standalone.ipa" \
@@ -84,6 +102,7 @@ jobs:
       - name: 4. Compilar AutoJIT.dylib (StikDebug URL Trigger + universal.js)
         if: ${{ inputs.auto_jit_url_scheme }}
         run: |
+          set -euo pipefail
           cat << 'EOF' > work/AutoJIT.m
           #import <Foundation/Foundation.h>
           #import <UIKit/UIKit.h>
@@ -123,6 +142,7 @@ jobs:
 
       - name: 5. Injetar Dylib, StikJIT.framework e melhorias no Info.plist
         run: |
+          set -euo pipefail
           mkdir -p work/extracted work/stikjit_tmp
           unzip -q work/raw_standalone.ipa -d work/extracted
           APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
@@ -181,11 +201,11 @@ jobs:
           find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
           # Reempacotar IPA limpo
-          cd work/extracted
-          zip -qry "../${OUTPUT_NAME}.ipa" Payload
+          (cd work/extracted && zip -qry "../${OUTPUT_NAME}.ipa" Payload)
 
       - name: 6. Resumo do build
         run: |
+          set -euo pipefail
           APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
           PLIST="$APP_DIR/Info.plist"
           FINAL_BID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PLIST")
