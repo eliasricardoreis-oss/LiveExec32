@@ -76,25 +76,49 @@ jobs:
           cd ..
 
           git clone --depth 1 https://github.com/tyilo/insert_dylib.git
-          clang -O3 insert_dylib/insert_dylib/main.c -o /usr/local/bin/insert_dylib
-          chmod +x /usr/local/bin/insert_dylib
+          mkdir -p "$RUNNER_TEMP/bin"
+          clang -O3 insert_dylib/insert_dylib/main.c -o "$RUNNER_TEMP/bin/insert_dylib"
+          chmod +x "$RUNNER_TEMP/bin/insert_dylib"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: 2. Baixar IPA alvo, LiveExec32.ipa e StikJIT
         run: |
           set -euo pipefail
           mkdir -p work
-          curl -fL "$APP_IPA_URL" -o work/target_32bit.ipa
-          curl -fL "$LIVEEXEC32_IPA_URL" -o work/LiveExec32.ipa
+
+          download_zip() {
+            local url="$1"
+            local out="$2"
+            local label="$3"
+
+            curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$out"
+
+            if ! unzip -tqq "$out" >/dev/null 2>&1; then
+              echo "ERRO: $label ($out) não é um ZIP/IPA válido."
+              echo "Tamanho: $(wc -c < "$out") bytes"
+              echo "Primeiras linhas (possível HTML/erro):"
+              head -n 20 "$out" || true
+              exit 1
+            fi
+          }
+
+          download_zip "$APP_IPA_URL" "work/target_32bit.ipa" "IPA alvo"
+          download_zip "$LIVEEXEC32_IPA_URL" "work/LiveExec32.ipa" "LiveExec32.ipa"
 
           if [ -n "$STIKJIT_URL" ]; then
-            curl -fL "$STIKJIT_URL" -o work/StikJIT.xcframework.zip
+            if curl -fsSL --retry 3 --retry-delay 2 "$STIKJIT_URL" -o work/StikJIT.xcframework.zip && unzip -tqq work/StikJIT.xcframework.zip >/dev/null 2>&1; then
+              echo "StikJIT.xcframework.zip validado."
+            else
+              echo "AVISO: StikJIT_URL não retornou um ZIP válido; ignorando."
+              rm -f work/StikJIT.xcframework.zip
+            fi
           fi
 
       - name: 3. Empacotar Runtime Standalone do LiveExec32
         run: |
           set -euo pipefail
           cd LiveExec32
-          bash Scripts/inject-standalone.sh \
+          bash -x Scripts/inject-standalone.sh \
             --output "../work/raw_standalone.ipa" \
             "../work/target_32bit.ipa" \
             "../work/LiveExec32.ipa"
@@ -143,8 +167,9 @@ jobs:
       - name: 5. Injetar Dylib, StikJIT.framework e melhorias no Info.plist
         run: |
           set -euo pipefail
+          rm -rf work/extracted work/stikjit_tmp
           mkdir -p work/extracted work/stikjit_tmp
-          unzip -q work/raw_standalone.ipa -d work/extracted
+          ditto -x -k work/raw_standalone.ipa work/extracted
           APP_DIR=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
           PLIST="$APP_DIR/Info.plist"
           EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$PLIST")
@@ -154,18 +179,20 @@ jobs:
 
           # Embutir StikJIT.framework (ios-arm64) se for um zip válido
           if [ -f work/StikJIT.xcframework.zip ] && unzip -tqq work/StikJIT.xcframework.zip; then
-            unzip -q work/StikJIT.xcframework.zip -d work/stikjit_tmp
+            ditto -x -k work/StikJIT.xcframework.zip work/stikjit_tmp
             FRAMEWORK_SRC=$(find work/stikjit_tmp -path "*ios-arm64/StikJIT.framework" | head -n 1)
             if [ -n "$FRAMEWORK_SRC" ]; then
-              cp -R "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/"
+              rm -rf "$APP_DIR/Frameworks/StikJIT.framework"
+              ditto "$FRAMEWORK_SRC" "$APP_DIR/Frameworks/StikJIT.framework"
               echo "StikJIT.framework embutido."
             fi
           fi
 
           # Injetar AutoJIT.dylib no executável ARM64 principal
           if [ -f work/AutoJIT.dylib ]; then
-            cp work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
-            insert_dylib --all-yes --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
+            rm -f "$APP_DIR/Frameworks/AutoJIT.dylib"
+            ditto work/AutoJIT.dylib "$APP_DIR/Frameworks/AutoJIT.dylib"
+            "$RUNNER_TEMP/bin/insert_dylib" --all-yes --strip-codesig --inplace "@executable_path/Frameworks/AutoJIT.dylib" "$EXEC_PATH"
             echo "AutoJIT.dylib injetada em $EXEC_NAME."
           fi
 
@@ -200,8 +227,9 @@ jobs:
           find "$APP_DIR" -name "*.mobileprovision" -type f -delete 2>/dev/null || true
           find work/extracted -name ".DS_Store" -delete 2>/dev/null || true
 
-          # Reempacotar IPA limpo
-          (cd work/extracted && zip -qry "../${OUTPUT_NAME}.ipa" Payload)
+          # Reempacotar IPA limpo preservando symlinks
+          rm -f "work/${OUTPUT_NAME}.ipa"
+          (cd work/extracted && ditto -c -k --sequesterRsrc --keepParent Payload "../${OUTPUT_NAME}.ipa")
 
       - name: 6. Resumo do build
         run: |
